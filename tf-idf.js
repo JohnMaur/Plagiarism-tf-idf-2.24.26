@@ -168,7 +168,7 @@ app.post('/check-plagiarism', upload.single('file'), async (req, res) => {
     const highest = analyzed.reduce((prev, curr) => curr.snippetSimilarity > prev.snippetSimilarity ? curr : prev, analyzed[0] || { snippetSimilarity: 0 });
 
     // ----- 4. Send to Python SVM API for semantic check
-    const svmRes = await axios.post('http://127.0.0.1:5001/classify-text', {
+    const svmRes = await axios.post('https://plagiarism-svm-api-2-24-26.onrender.com/classify-text', {
       vector: textVec
     });
     const { decision, svmProbability } = svmRes.data;
@@ -243,7 +243,7 @@ app.post('/check-plagiarism', upload.single('file'), async (req, res) => {
       const label =
         finalDecision === "Plagiarized" ? 1 : 0;
 
-      await axios.post("http://127.0.0.1:5001/update-model", {
+      await axios.post("https://plagiarism-svm-api-2-24-26.onrender.com/update-model", {
         X: [textVec],
         y: [label]
       });
