@@ -76,6 +76,40 @@ const calculateTfIdfVector = (text) => {
 };
 
 /* --------------------------
+   Database-based Confidence
+--------------------------- */
+const calculateDBConfidence = async (textVec) => {
+  const records = await db.collection('plagiarism_records').find({}).toArray();
+
+  let similarities = [];
+
+  for (const r of records) {
+    tfidf.documents = [];
+    tfidf.addDocument(r.text);
+
+    const recordVec = calculateTfIdfVector(r.text);
+    const sim = cosineSimilarity(textVec, recordVec) * 100;
+
+    if (sim >= 50) similarities.push(sim);
+  }
+
+  if (similarities.length === 0) {
+    return { confidence: 0, matches: 0 };
+  }
+
+  const avgSimilarity =
+    similarities.reduce((a, b) => a + b, 0) / similarities.length;
+
+  // Saturates confidence after 5 matching samples
+  const saturationFactor = Math.min(similarities.length / 5, 1);
+
+  return {
+    confidence: Math.min(avgSimilarity * saturationFactor, 100),
+    matches: similarities.length
+  };
+};
+
+/* --------------------------
    Main Plagiarism Check Route
 --------------------------- */
 app.post('/check-plagiarism', upload.single('file'), async (req, res) => {
@@ -137,53 +171,95 @@ app.post('/check-plagiarism', upload.single('file'), async (req, res) => {
     const svmRes = await axios.post('http://127.0.0.1:5001/classify-text', {
       vector: textVec
     });
-    const { decision, confidence, marginDistance } = svmRes.data;
+    const { decision, svmProbability } = svmRes.data;
+
+    // ----- 5. DATABASE-BASED CONFIDENCE
+    const {
+      confidence: dbConfidence,
+      matches: matchedSamples
+    } = await calculateDBConfidence(textVec);
+
+    const THRESHOLD = 50;
+
+    let finalDecision = "Original";
+
+    // 🔥 Rule A: Google snippet similarity
+    if (highest.snippetSimilarity >= THRESHOLD) {
+      finalDecision = "Plagiarized";
+    }
+
+    // 🔥 Rule B: Database confidence
+    else if (dbConfidence >= THRESHOLD) {
+      finalDecision = "Plagiarized";
+    }
+
+    // 🔥 Rule C: Semantic similarity flag
+    else if (semanticFlag === true) {
+      finalDecision = "Plagiarized";
+    }
+
+    // 🔥 Rule D: SVM probability fallback
+    else if (svmProbability >= THRESHOLD) {
+      finalDecision = "Plagiarized";
+    }
+
+    const finalConfidence = Math.max(
+      highest.snippetSimilarity,
+      dbConfidence,
+      svmProbability
+    );
 
     // ----- 5. Conditionally save record to MongoDB
-if (highest.snippetSimilarity >= 50) {
-  await db.collection('plagiarism_records').insertOne({
-    text: normalized,
-    similarity: highest.snippetSimilarity,
-    svmDecision: decision,
-    confidence,
-    marginDistance,
-    createdAt: new Date()
-  });
-  console.log("📥 Record inserted into database (similarity ≥ 50%)");
-} else {
-  console.log(`⛔ Record NOT inserted (similarity ${highest.snippetSimilarity.toFixed(2)}% < 50%)`);
-}
+    if (highest.snippetSimilarity >= 50) {
+      await db.collection('plagiarism_records').insertOne({
+        text: normalized,
+        similarity: highest.snippetSimilarity,
+        svmDecision: finalDecision,
+        confidence: finalConfidence,
+        matchedSamples,
+        svmProbability,
+        createdAt: new Date()
+      });
 
-// ----- 6. Compare against DB for future semantic detection
-const pastRecords = await db.collection('plagiarism_records').find({}).toArray();
-let semanticFlag = false;
-pastRecords.forEach(r => {
-  const simVec = calculateTfIdfVector(r.text);
-  const simScore = cosineSimilarity(textVec, simVec) * 100;
-  if (simScore > 60) semanticFlag = true;
-});
-console.log(`🔍 Semantic similarity flag: ${semanticFlag}`);
+      console.log("📥 Record inserted into database");
+      console.log(`📝 Decision: ${finalDecision}`);
+      console.log(`📊 Confidence: ${finalConfidence.toFixed(2)}%`);
+    } else {
+      console.log(`⛔ Record NOT inserted (similarity ${highest.snippetSimilarity.toFixed(2)}% < 50%)`);
+    }
 
-// ----- 7. Trigger SVM retraining (ONLY ONCE, AFTER semanticFlag is ready)
-try {
-  const label = decision === "Plagiarized" || semanticFlag ? 1 : 0;
-  await axios.post("http://127.0.0.1:5001/update-model", {
-    X: [textVec],
-    y: [label]
-  });
-  console.log("🔄 SVM model updated with new sample");
-} catch (err) {
-  console.error("⚠️ Failed to update SVM model:", err.message);
-}
+    // ----- 6. Compare against DB for future semantic detection
+    const pastRecords = await db.collection('plagiarism_records').find({}).toArray();
+    let semanticFlag = false;
+    pastRecords.forEach(r => {
+      const simVec = calculateTfIdfVector(r.text);
+      const simScore = cosineSimilarity(textVec, simVec) * 100;
+      if (simScore > 60) semanticFlag = true;
+    });
+    console.log(`🔍 Semantic similarity flag: ${semanticFlag}`);
+
+    // ----- 7. Trigger SVM retraining (ONLY ONCE, AFTER semanticFlag is ready)
+    try {
+      const label =
+        finalDecision === "Plagiarized" ? 1 : 0;
+
+      await axios.post("http://127.0.0.1:5001/update-model", {
+        X: [textVec],
+        y: [label]
+      });
+      console.log("🔄 SVM model updated with new sample");
+    } catch (err) {
+      console.error("⚠️ Failed to update SVM model:", err.message);
+    }
 
     res.json({
       plagiarismPercentage: highest.snippetSimilarity.toFixed(2),
-      svmDecision: decision,
-      confidence,
+      svmDecision: finalDecision,
+      confidence: finalConfidence.toFixed(2),
+      matchedSamples,
       semanticFlag,
       results: analyzed.sort((a, b) => b.snippetSimilarity - a.snippetSimilarity)
     });
-
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
